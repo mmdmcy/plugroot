@@ -3,7 +3,6 @@ package main
 // doctor: a read-only host health scan; release-check.
 
 import (
-	"encoding/json"
 	"fmt"
 	"os"
 	"runtime"
@@ -738,29 +737,29 @@ func doctorDockerVolumes() doctorFinding {
 	return finding("warn", "docker-volumes", fmt.Sprintf("%d unused Docker volume(s) detected", len(volumes)), limitLines(volumes, 12))
 }
 
+// doctorDockerReclaimable counts what Docker could reclaim instead of
+// measuring it: `docker system df` sizes every image, container, volume and
+// build cache and takes seconds, while these listings take a fraction of
+// one. Unused volumes are doctorDockerVolumes' finding.
 func doctorDockerReclaimable() doctorFinding {
-	out := runCommand("docker", []string{"system", "df", "--format", "{{json .}}"}, "", nil)
-	if out.Code != 0 {
-		return finding("info", "docker-cache", "could not inspect Docker reclaimable data", out.Text)
+	images := runCommand("docker", []string{"image", "ls", "-qf", "dangling=true"}, "", nil)
+	if images.Code != 0 {
+		return finding("info", "docker-cache", "could not inspect Docker reclaimable data", images.Text)
+	}
+	containers := runCommand("docker", []string{"container", "ls", "-aq", "--filter", "status=exited", "--filter", "status=created"}, "", nil)
+	if containers.Code != 0 {
+		return finding("info", "docker-cache", "could not inspect Docker reclaimable data", containers.Text)
 	}
 	var reclaimable []string
-	for _, line := range nonBlankLines(out.Text) {
-		var value any
-		if json.Unmarshal([]byte(line), &value) != nil {
-			continue
-		}
-		object, _ := value.(map[string]any)
-		itemType, ok := object["Type"].(string)
-		if !ok {
-			itemType = "Docker data"
-		}
-		amount, _ := object["Reclaimable"].(string)
-		if !strings.HasPrefix(amount, "0B") {
-			reclaimable = append(reclaimable, fmt.Sprintf("%s: %s reclaimable", itemType, amount))
-		}
+	if n := len(nonBlankLines(images.Text)); n > 0 {
+		reclaimable = append(reclaimable, fmt.Sprintf("%d dangling image(s)", n))
+	}
+	if n := len(nonBlankLines(containers.Text)); n > 0 {
+		reclaimable = append(reclaimable, fmt.Sprintf("%d stopped container(s)", n))
 	}
 	if len(reclaimable) == 0 {
 		return findingOK("docker-cache", "Docker reports no reclaimable data")
 	}
-	return finding("info", "docker-cache", "Docker has reclaimable data", limitLines(reclaimable, 8))
+	detail := strings.Join(reclaimable, ", ") + "; `docker system df` shows the sizes"
+	return finding("info", "docker-cache", "Docker has reclaimable data", detail)
 }
