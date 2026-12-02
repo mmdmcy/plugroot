@@ -788,3 +788,67 @@ func TestArchiveMembersFollowTheRestoreTargets(t *testing.T) {
 		t.Fatal(roots, err)
 	}
 }
+
+// fakeDocker puts a `docker` script first on PATH that prints the given
+// output for each argument list and fails on any other, so tests never
+// reach the real Docker.
+func fakeDocker(t *testing.T, outputs map[string]string) {
+	t.Helper()
+	dir := t.TempDir()
+	script := "#!/bin/sh\ncase \"$*\" in\n"
+	i := 0
+	for args, out := range outputs {
+		i++
+		file := filepath.Join(dir, fmt.Sprintf("out%d", i))
+		if err := os.WriteFile(file, []byte(out), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		script += fmt.Sprintf("  %q) cat %q ;;\n", args, file)
+	}
+	script += "  *) echo \"unexpected: docker $*\" >&2; exit 1 ;;\nesac\n"
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+const (
+	fakeDanglingImages    = "image ls -qf dangling=true"
+	fakeStoppedContainers = "container ls -aq --filter status=exited --filter status=created"
+)
+
+func TestDoctorDockerReclaimableCountsWithoutSystemDF(t *testing.T) {
+	fakeDocker(t, map[string]string{
+		fakeDanglingImages:    "sha256:aaa\nsha256:bbb\nsha256:ccc",
+		fakeStoppedContainers: "c1\nc2",
+	})
+	f := doctorDockerReclaimable()
+	if f.severity != "info" || f.check != "docker-cache" || f.message != "Docker has reclaimable data" || f.detail == nil {
+		t.Fatalf("%+v", f)
+	}
+	want := "3 dangling image(s), 2 stopped container(s); `docker system df` shows the sizes"
+	if *f.detail != want {
+		t.Fatalf("detail %q, want %q", *f.detail, want)
+	}
+}
+
+func TestDoctorDockerReclaimableOKWhenNothingToReclaim(t *testing.T) {
+	fakeDocker(t, map[string]string{fakeDanglingImages: "", fakeStoppedContainers: ""})
+	f := doctorDockerReclaimable()
+	if f.severity != "ok" || f.check != "docker-cache" {
+		t.Fatalf("%+v", f)
+	}
+}
+
+func TestDoctorDockerReclaimableInfoWhenDockerFailsOrIsAbsent(t *testing.T) {
+	fakeDocker(t, map[string]string{})
+	f := doctorDockerReclaimable()
+	if f.severity != "info" || f.check != "docker-cache" || f.message != "could not inspect Docker reclaimable data" {
+		t.Fatalf("%+v", f)
+	}
+	t.Setenv("PATH", t.TempDir())
+	f = doctorDockerReclaimable()
+	if f.severity != "info" || f.check != "docker-cache" || f.message != "could not inspect Docker reclaimable data" {
+		t.Fatalf("%+v", f)
+	}
+}
