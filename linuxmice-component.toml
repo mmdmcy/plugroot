@@ -6,7 +6,7 @@ summary = "Optional LinuxMice provider integration that remains independently de
 component_type = "provider"
 standalone = true
 platforms = ["debian", "ubuntu"]
-documentation = "https://docs.katteke.com/products/plugroot/"
+documentation = "https://github.com/mmdmcy/plugroot"
 
 [installation]
 package = "linuxmice-provider-plugroot"
