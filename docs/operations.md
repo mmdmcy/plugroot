@@ -102,3 +102,38 @@ By default, `plugroot apply` skips repository network updates. Use
 `plugroot repos sync` when you want to clone, fetch, or pull managed repos, or
 `plugroot apply --sync-repos` when you intentionally want syncing combined with
 an apply.
+
+## Binary releases
+
+A `systemd` service whose unit runs `<state root>/releases/<id>/current/<id>`
+gets new builds through `plugroot release`:
+
+```text
+plugroot release motehold                      # list builds, mark current
+plugroot release motehold target/release/motehold --restart
+plugroot release motehold rollback --restart
+```
+
+Each build is copied into `releases/<id>/<UTC stamp>/` and `current` is
+flipped with one rename, so the previous build stays on disk for rollback.
+Without `--restart` the running service keeps the old build until
+`plugroot restart <id>`. The releases directory must be writable by whoever
+runs the command (root-owned directories need `sudo`).
+
+## Web dashboard
+
+`plugroot web` serves a small private dashboard.
+
+- Plugroot Web Basic auth / login through `PLUGROOT_WEB_USER` and
+  `PLUGROOT_WEB_PASSWORD`; optional only while every bind address is loopback.
+- Minimal unauthenticated component health at
+  `/.well-known/linuxmice/component`; it exposes no service inventory, state
+  paths, repository details, or credentials.
+- `plugroot web` accepts repeated `--bind` flags, and `PLUGROOT_WEB_BIND` may
+  list comma-separated addresses. Keep `127.0.0.1:8786` in that list on a host
+  whose dashboard binds a private carrier address, so the loopback endpoint
+  declared in `linuxmice-component.toml` stays reachable for LinuxMice.
+
+`linuxmice-component.toml` is the canonical optional catalog declaration for
+that status surface. Plugroot does not require LinuxMice to run and LinuxMice
+does not read Plugroot's private manifest or runtime state.
