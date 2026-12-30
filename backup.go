@@ -4,6 +4,7 @@ package main
 // the state root and the host's edge configuration.
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -101,7 +102,7 @@ func cmdEmergency(ctx *Context, args []string) (int, error) {
 	return 2, nil
 }
 
-func runEmergencyExport(ctx *Context, options emergencyExportOptions) (int, error) {
+func runEmergencyExport(ctx *Context, options emergencyExportOptions) (exitCode int, retErr error) {
 	if !options.yes && !options.dryRun {
 		fmt.Fprintln(os.Stderr, "refusing to export without --yes; run --dry-run first to inspect the plan")
 		return 2, nil
@@ -113,27 +114,19 @@ func runEmergencyExport(ctx *Context, options emergencyExportOptions) (int, erro
 	if err := validateEmergencyOutputBoundary(ctx, outputDir); err != nil {
 		return 0, err
 	}
-	if options.createOutputDir {
-		if err := os.MkdirAll(outputDir, 0o777); err != nil {
-			return 0, ioError(err)
-		}
-		if err := chownPathToUser(outputDir, options.ownerUser); err != nil {
-			return 0, err
-		}
-	}
-	if err := validateEmergencyOutputDir(outputDir); err != nil {
+	codeRoot, stateRoot, err := validateEmergencyRoots(ctx)
+	if err != nil {
 		return 0, err
 	}
+
 	timestamp := emergencyTimestamp()
 	stem := fmt.Sprintf("plugroot-emergency-%s-%s", sanitizeFilenameComponent(emergencyHostName(ctx)), timestamp)
-	tarPath := joinPath(outputDir, stem+".tar.zst")
 	encryptedPath := joinPath(outputDir, stem+".tar.zst.gpg")
 	companionPath := joinPath(outputDir, stem+".manifest.json")
-	metadataDir := joinPath(tempDir(), stem+"-metadata")
 
-	included, skipped := emergencySources(ctx)
+	included, skipped := emergencySourcesWithRoots(ctx, codeRoot, stateRoot)
 	manifest := emergencyExportManifest{
-		Version: 1, CreatedUTC: timestamp, CodeRoot: cleanPath(ctx.Root), StateRoot: cleanPath(ctx.stateRoot()),
+		Version: 1, CreatedUTC: timestamp, CodeRoot: codeRoot, StateRoot: stateRoot,
 		OutputDir: outputDir, EncryptedArchive: encryptedPath,
 		IncludedPaths: []string{}, SkippedPaths: []string{}, MetadataCommands: []string{},
 	}
@@ -150,43 +143,69 @@ func runEmergencyExport(ctx *Context, options emergencyExportOptions) (int, erro
 	if options.dryRun {
 		return 0, nil
 	}
+
+	createdOutputDir := false
+	if options.createOutputDir && !exists(outputDir) {
+		if err := os.MkdirAll(outputDir, 0o755); err != nil {
+			return 0, ioError(err)
+		}
+		createdOutputDir = true
+	}
+	if err := validateEmergencyOutputDir(outputDir); err != nil {
+		return 0, err
+	}
+	if createdOutputDir {
+		if err := chownPathToUser(outputDir, options.ownerUser); err != nil {
+			return 0, err
+		}
+	}
 	if err := validateEmergencyTools(options.passphraseFile); err != nil {
 		return 0, err
 	}
-	if exists(tarPath) || exists(encryptedPath) || exists(companionPath) {
+	if exists(encryptedPath) || exists(companionPath) {
 		return 0, errors.New("refusing to overwrite an existing emergency export file")
 	}
-	if err := os.Mkdir(metadataDir, 0o777); err != nil {
+
+	workDir, err := os.MkdirTemp("", stem+"-*")
+	if err != nil {
 		return 0, ioError(err)
 	}
-	exportErr := func() error {
-		if err := writeEmergencyMetadata(metadataDir, manifest); err != nil {
-			return err
+	defer func() {
+		if rmErr := os.RemoveAll(workDir); rmErr != nil && retErr == nil {
+			retErr = fmt.Errorf("failed to clean up temporary export directory %s: %w", workDir, ioError(rmErr))
 		}
-		if err := writeJSONFile(companionPath, manifest.json()); err != nil {
-			return err
-		}
-		if err := createEmergencyTar(ctx, included, metadataDir, tarPath); err != nil {
-			return err
-		}
-		if err := encryptEmergencyTar(tarPath, encryptedPath, options.passphraseFile); err != nil {
-			return err
-		}
-		if err := chownPathToUser(encryptedPath, options.ownerUser); err != nil {
-			return err
-		}
-		if err := chownPathToUser(companionPath, options.ownerUser); err != nil {
-			return err
-		}
-		fmt.Printf("wrote encrypted export: %s\n", encryptedPath)
-		fmt.Printf("wrote companion manifest: %s\n", companionPath)
-		return nil
 	}()
-	os.Remove(tarPath)
-	os.RemoveAll(metadataDir)
-	if exportErr != nil {
-		return 0, exportErr
+	metadataDir := joinPath(workDir, stem+"-metadata")
+	if err := os.Mkdir(metadataDir, 0o700); err != nil {
+		return 0, ioError(err)
 	}
+	stagedEncrypted := joinPath(workDir, stem+".tar.zst.gpg")
+	stagedManifest := joinPath(workDir, stem+".manifest.json")
+
+	if err := writeEmergencyMetadata(metadataDir, manifest); err != nil {
+		return 0, err
+	}
+	if err := writeJSONFileAtomic(stagedManifest, manifest.json(), 0o644); err != nil {
+		return 0, err
+	}
+	if err := streamAndEncryptEmergencyTar(ctx, included, metadataDir, stagedEncrypted, options.passphraseFile); err != nil {
+		return 0, err
+	}
+	if err := publishFile(stagedEncrypted, encryptedPath, 0o600); err != nil {
+		return 0, err
+	}
+	if err := publishFile(stagedManifest, companionPath, 0o644); err != nil {
+		os.Remove(encryptedPath)
+		return 0, err
+	}
+	if err := chownPathToUser(encryptedPath, options.ownerUser); err != nil {
+		return 0, err
+	}
+	if err := chownPathToUser(companionPath, options.ownerUser); err != nil {
+		return 0, err
+	}
+	fmt.Printf("wrote encrypted export: %s\n", encryptedPath)
+	fmt.Printf("wrote companion manifest: %s\n", companionPath)
 	return 0, nil
 }
 
@@ -267,11 +286,46 @@ func parseEmergencyExportOptions(args []string) (emergencyExportOptions, bool, e
 	return options, true, nil
 }
 
+func validateEmergencyRoots(ctx *Context) (string, string, error) {
+	codeRaw := cleanPath(ctx.Root)
+	stateRaw := cleanPath(ctx.stateRoot())
+	codeRoot, err := canonicalize(codeRaw)
+	if err != nil {
+		return "", "", fmt.Errorf("code root is missing or inaccessible: %s: %w", codeRaw, err)
+	}
+	if !isDir(codeRoot) {
+		return "", "", fmt.Errorf("code root is not a directory: %s", codeRoot)
+	}
+	stateRoot, err := canonicalize(stateRaw)
+	if err != nil {
+		return "", "", fmt.Errorf("state root is missing or inaccessible: %s: %w", stateRaw, err)
+	}
+	if !isDir(stateRoot) {
+		return "", "", fmt.Errorf("state root is not a directory: %s", stateRoot)
+	}
+	if sameOrInside(codeRoot, stateRoot) || sameOrInside(stateRoot, codeRoot) {
+		return "", "", fmt.Errorf("code root (%s) and state root (%s) must be distinct, non-nested directories", codeRoot, stateRoot)
+	}
+	return codeRoot, stateRoot, nil
+}
+
 func validateEmergencyOutputBoundary(ctx *Context, outputDir string) error {
-	if sameOrInside(cleanPath(ctx.Root), outputDir) {
+	codeRoot := cleanPath(ctx.Root)
+	stateRoot := cleanPath(ctx.stateRoot())
+	checkOut := cleanPath(outputDir)
+	if resolved, err := canonicalize(codeRoot); err == nil {
+		codeRoot = resolved
+	}
+	if resolved, err := canonicalize(stateRoot); err == nil {
+		stateRoot = resolved
+	}
+	if resolved, err := canonicalize(checkOut); err == nil {
+		checkOut = resolved
+	}
+	if sameOrInside(codeRoot, checkOut) {
 		return errors.New("output directory must not be inside the Plugroot code checkout")
 	}
-	if sameOrInside(cleanPath(ctx.stateRoot()), outputDir) {
+	if sameOrInside(stateRoot, checkOut) {
 		return errors.New("output directory must not be inside the Plugroot state root")
 	}
 	return nil
@@ -362,35 +416,83 @@ func chownPathToUser(path string, user *string) error {
 const emergencyReadme = "Plugroot emergency export metadata. The companion .manifest.json next to the encrypted archive is intentionally non-secret; this directory is inside the encrypted archive and may contain private host inventory.\n"
 
 func writeEmergencyMetadata(dir string, manifest emergencyExportManifest) error {
-	if err := writeJSONFile(joinPath(dir, "manifest.json"), manifest.json()); err != nil {
+	if err := writeJSONFileAtomic(joinPath(dir, "manifest.json"), manifest.json(), 0o600); err != nil {
 		return err
 	}
-	if err := os.WriteFile(joinPath(dir, "README.txt"), []byte(emergencyReadme), 0o666); err != nil {
+	if err := os.WriteFile(joinPath(dir, "README.txt"), []byte(emergencyReadme), 0o600); err != nil {
 		return ioError(err)
 	}
 	for _, spec := range emergencyMetadataCommands() {
 		out := runCommand(spec.program, spec.args, "", nil)
 		text := fmt.Sprintf("$ %s\nexit: %d\n\n%s\n", commandLineForSpec(spec), out.Code, out.Text)
-		if err := os.WriteFile(joinPath(dir, spec.fileName), []byte(text), 0o666); err != nil {
+		if err := os.WriteFile(joinPath(dir, spec.fileName), []byte(text), 0o600); err != nil {
 			return ioError(err)
 		}
 	}
 	return nil
 }
 
-func writeJSONFile(path string, value jsonObject) error {
-	return ioError(os.WriteFile(path, []byte(prettyJSON(value)+"\n"), 0o666))
+func writeJSONFileAtomic(path string, value jsonObject, mode os.FileMode) error {
+	parent, ok := parentPath(path)
+	if !ok || parent == "" {
+		parent = "."
+	}
+	tmp, err := os.CreateTemp(parent, ".plugroot-json-*")
+	if err != nil {
+		return ioError(err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.WriteString(prettyJSON(value) + "\n"); err != nil {
+		tmp.Close()
+		return ioError(err)
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		tmp.Close()
+		return ioError(err)
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return ioError(err)
+	}
+	if err := tmp.Close(); err != nil {
+		return ioError(err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return ioError(err)
+	}
+	cleanup = false
+	return nil
 }
 
-func createEmergencyTar(ctx *Context, sources []emergencySource, metadataDir, tarPath string) error {
-	args := []string{"--zstd", "-cf", tarPath}
-	for _, exclude := range emergencyTarExcludes(ctx) {
-		args = append(args, "--exclude="+exclude)
+func publishFile(staged, dest string, mode os.FileMode) error {
+	if err := os.Chmod(staged, mode); err != nil {
+		return ioError(err)
 	}
-	args = append(args, "-C", "/")
+	if err := os.Rename(staged, dest); err == nil {
+		return nil
+	}
+	// Cross-filesystem move: copy to temp sibling, sync, rename atomically.
+	if err := copyFile(staged, dest); err != nil {
+		return err
+	}
+	return ioError(os.Chmod(dest, mode))
+}
+
+func streamAndEncryptEmergencyTar(ctx *Context, sources []emergencySource, metadataDir, encryptedPath string, passphraseFile *string) error {
+	tarArgs := []string{"--zstd", "-cf", "-"}
+	for _, exclude := range emergencyTarExcludes(ctx) {
+		tarArgs = append(tarArgs, "--exclude="+exclude)
+	}
+	tarArgs = append(tarArgs, "-C", "/")
 	for _, s := range sources {
 		if path, ok := tarRelativePath(s.path); ok {
-			args = append(args, path)
+			tarArgs = append(tarArgs, path)
 		}
 	}
 	parent, ok := parentPath(metadataDir)
@@ -401,26 +503,46 @@ func createEmergencyTar(ctx *Context, sources []emergencySource, metadataDir, ta
 	if !ok {
 		return errors.New("invalid metadata path")
 	}
-	args = append(args, "-C", parent, name)
-	out := runCommand("tar", args, "", nil)
-	if out.Code == 0 {
-		return nil
-	}
-	return fmt.Errorf("tar failed: %s", out.Text)
-}
+	tarArgs = append(tarArgs, "-C", parent, name)
 
-func encryptEmergencyTar(tarPath, encryptedPath string, passphraseFile *string) error {
-	var args []string
+	var gpgArgs []string
 	if passphraseFile != nil {
-		args = append(args, "--batch", "--yes", "--pinentry-mode", "loopback", "--passphrase-file", *passphraseFile)
+		gpgArgs = append(gpgArgs, "--batch", "--yes", "--pinentry-mode", "loopback", "--passphrase-file", *passphraseFile)
 	}
-	args = append(args, "--symmetric", "--cipher-algo", "AES256", "--output", encryptedPath, tarPath)
-	out := runCommand("gpg", args, "", nil)
-	if out.Code == 0 {
-		return nil
+	gpgArgs = append(gpgArgs, "--symmetric", "--cipher-algo", "AES256", "--output", encryptedPath)
+
+	tarCmd := exec.Command("tar", tarArgs...)
+	gpgCmd := exec.Command("gpg", gpgArgs...)
+	pipe, err := tarCmd.StdoutPipe()
+	if err != nil {
+		return ioError(err)
 	}
-	os.Remove(encryptedPath)
-	return fmt.Errorf("gpg failed: %s", out.Text)
+	var tarErr, gpgErr bytes.Buffer
+	tarCmd.Stderr = &tarErr
+	gpgCmd.Stdin = pipe
+	gpgCmd.Stderr = &gpgErr
+
+	if err := gpgCmd.Start(); err != nil {
+		pipe.Close()
+		return fmt.Errorf("gpg start failed: %s", startError(err))
+	}
+	if err := tarCmd.Start(); err != nil {
+		pipe.Close()
+		gpgCmd.Wait()
+		os.Remove(encryptedPath)
+		return fmt.Errorf("tar start failed: %s", startError(err))
+	}
+	tarRunErr := tarCmd.Wait()
+	gpgRunErr := gpgCmd.Wait()
+	if tarRunErr != nil {
+		os.Remove(encryptedPath)
+		return fmt.Errorf("tar failed: %s", strings.TrimSpace(tarErr.String()))
+	}
+	if gpgRunErr != nil {
+		os.Remove(encryptedPath)
+		return fmt.Errorf("gpg failed: %s", strings.TrimSpace(gpgErr.String()))
+	}
+	return nil
 }
 
 func printEmergencyExportPlan(m emergencyExportManifest, encryptedPath string, dryRun bool, passphraseFile *string) {
@@ -504,9 +626,13 @@ func programAvailable(program string) bool {
 }
 
 func emergencySources(ctx *Context) ([]emergencySource, []emergencySource) {
+	return emergencySourcesWithRoots(ctx, cleanPath(ctx.Root), cleanPath(ctx.stateRoot()))
+}
+
+func emergencySourcesWithRoots(ctx *Context, codeRoot, stateRoot string) ([]emergencySource, []emergencySource) {
 	candidates := []emergencySource{
-		{"code root", cleanPath(ctx.Root)},
-		{"state root", cleanPath(ctx.stateRoot())},
+		{"code root", codeRoot},
+		{"state root", stateRoot},
 		{"rustdesk system config", "/etc/rustdesk"},
 		{"ufw config", "/etc/ufw"},
 		{"tailscale config", "/etc/tailscale"},

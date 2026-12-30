@@ -13,7 +13,9 @@ services:
     image: codeberg.org/forgejo/forgejo:15
     container_name: selfhost-forgejo
     restart: unless-stopped
-    env_file: /opt/plugroot-state/.env
+    # Dedicated env file containing only Forgejo-specific variables (avoid
+    # passing the shared state-root .env with unrelated app credentials).
+    env_file: "${FORGEJO_ENV_FILE:-/opt/plugroot-state/services/forgejo/forgejo.env}"
     environment:
       USER_UID: "1000"
       USER_GID: "1000"
@@ -23,8 +25,8 @@ services:
       FORGEJO__server__ROOT_URL: "http://${FORGEJO_DOMAIN}:3000/"
       FORGEJO__server__SSH_DOMAIN: "${FORGEJO_DOMAIN}"
     ports:
-      - "${TAILNET_IP:-0.0.0.0}:3000:3000/tcp"
-      - "${TAILNET_IP:-0.0.0.0}:2222:22/tcp"
+      - "${TAILNET_IP:-127.0.0.1}:3000:3000/tcp"
+      - "${TAILNET_IP:-127.0.0.1}:2222:22/tcp"
     volumes:
       - /etc/localtime:/etc/localtime:ro
       - /opt/plugroot-state/services/forgejo/data:/data
@@ -40,8 +42,8 @@ services:
       TZ: "${TZ:-Europe/Amsterdam}"
       JELLYFIN_PublishedServerUrl: "${JELLYFIN_PUBLISHED_URL:-http://${PLUGROOT_HOSTNAME:-selfhost}:8096}"
     ports:
-      - "0.0.0.0:8096:8096/tcp"
-      - "0.0.0.0:7359:7359/udp"
+      - "${MEDIA_BIND_IP:-127.0.0.1}:8096:8096/tcp"
+      - "${MEDIA_BIND_IP:-127.0.0.1}:7359:7359/udp"
     volumes:
       - /opt/plugroot-state/services/jellyfin/config:/config
       - /opt/plugroot-state/services/jellyfin/cache:/cache
@@ -64,7 +66,7 @@ services:
       ND_CONFIGFILE: "/data/navidrome.toml"
       ND_PORT: "4533"
     ports:
-      - "0.0.0.0:4533:4533/tcp"
+      - "${MEDIA_BIND_IP:-127.0.0.1}:4533:4533/tcp"
     volumes:
       - /opt/plugroot-state/services/navidrome/data:/data
       - /opt/plugroot-state/media/music:/music
@@ -76,13 +78,13 @@ services:
     image: rustdesk/rustdesk-server:latest
     container_name: rustdesk-hbbs
     restart: unless-stopped
-    command: ["hbbs", "-r", "${RUSTDESK_RELAY:-${TAILNET_IP:-0.0.0.0}:21117}"]
+    command: ["hbbs", "-r", "${RUSTDESK_RELAY:-${TAILNET_IP:-127.0.0.1}:21117}"]
     volumes:
       - /opt/plugroot-state/rustdesk/data:/data
     ports:
-      - "${TAILNET_IP:-0.0.0.0}:21115:21115/tcp"
-      - "${TAILNET_IP:-0.0.0.0}:21116:21116/tcp"
-      - "${TAILNET_IP:-0.0.0.0}:21116:21116/udp"
+      - "${TAILNET_IP:-127.0.0.1}:21115:21115/tcp"
+      - "${TAILNET_IP:-127.0.0.1}:21116:21116/tcp"
+      - "${TAILNET_IP:-127.0.0.1}:21116:21116/udp"
     labels:
       plugroot.service: "rustdesk-relay"
       plugroot.role: "relay"
@@ -95,7 +97,7 @@ services:
     volumes:
       - /opt/plugroot-state/rustdesk/data:/data
     ports:
-      - "${TAILNET_IP:-0.0.0.0}:21117:21117/tcp"
+      - "${TAILNET_IP:-127.0.0.1}:21117:21117/tcp"
     labels:
       plugroot.service: "rustdesk-relay"
       plugroot.role: "relay"

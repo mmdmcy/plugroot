@@ -17,7 +17,10 @@ import (
 	"time"
 )
 
-const currentRelease = "current"
+const (
+	currentRelease       = "current"
+	previousReleaseFile  = ".previous"
+)
 
 // releaseChange is what `current` pointed at after a change, and before.
 type releaseChange struct {
@@ -37,14 +40,14 @@ func cmdRelease(ctx *Context, args []string) (int, error) {
 		switch {
 		case arg == "--restart":
 			restart = true
-		case strings.HasPrefix(arg, "--"):
+		case strings.HasPrefix(arg, "-"):
 			fmt.Fprintf(os.Stderr, "unknown option: %s\n", arg)
 			return 2, nil
 		default:
 			words = append(words, arg)
 		}
 	}
-	if len(words) == 0 {
+	if len(words) == 0 || len(words) > 2 {
 		fmt.Fprintln(os.Stderr, "usage: plugroot release <service> [<binary>|rollback] [--restart]")
 		return 2, nil
 	}
@@ -58,12 +61,20 @@ func cmdRelease(ctx *Context, args []string) (int, error) {
 		fmt.Fprintf(os.Stderr, "%s is a %s service; releases are for systemd units that run releases/%s/current\n", s.ID, s.Kind, s.ID)
 		return 2, nil
 	}
+	if len(words) > 1 && restart && !hasControl(s, "restart") {
+		fmt.Fprintf(os.Stderr, "%s does not allow `restart`\n", s.ID)
+		return 2, nil
+	}
 	dir := releaseDir(ctx, s)
 	rollingBack := len(words) > 1 && words[1] == "rollback"
 	var change releaseChange
 	var err error
 	switch {
 	case len(words) == 1:
+		if restart {
+			fmt.Fprintln(os.Stderr, "usage: plugroot release <service> [<binary>|rollback] [--restart]")
+			return 2, nil
+		}
 		listing, err := listReleases(dir)
 		if err != nil {
 			return 0, err
@@ -81,7 +92,7 @@ func cmdRelease(ctx *Context, args []string) (int, error) {
 		}
 		return 0, nil
 	case rollingBack:
-		change, err = rollbackRelease(dir)
+		change, err = rollbackReleaseFor(dir, s.ID)
 	default:
 		stamp := uniqueStamp(dir, releaseStamp())
 		change, err = installRelease(dir, s.ID, words[1], stamp)
@@ -101,10 +112,6 @@ func cmdRelease(ctx *Context, args []string) (int, error) {
 	if !restart {
 		fmt.Printf("the running service still uses the old build; `plugroot restart %s` switches\n", s.ID)
 		return 0, nil
-	}
-	if !hasControl(s, "restart") {
-		fmt.Fprintf(os.Stderr, "%s does not allow `restart`\n", s.ID)
-		return 2, nil
 	}
 	fmt.Printf("==> %s restart\n", s.ID)
 	out := runFixedAction(ctx, s, "restart")
@@ -130,8 +137,9 @@ func releaseDir(ctx *Context, s Service) string {
 	return joinPath(joinPath(ctx.stateRoot(), "releases"), s.ID)
 }
 
-// installRelease copies binary to <dir>/<stamp>/<name> (mode 0755) and
-// points <dir>/current at the new directory. Nothing on disk is removed.
+// installRelease stages binary in a hidden directory, records the active
+// release as its predecessor, renames it into <dir>/<stamp>, and points
+// <dir>/current at the new directory. Nothing on disk is removed.
 func installRelease(dir, name, binary, stamp string) (releaseChange, error) {
 	info, err := os.Stat(binary)
 	if err != nil {
@@ -146,14 +154,21 @@ func installRelease(dir, name, binary, stamp string) (releaseChange, error) {
 	if err := os.MkdirAll(dir, 0o777); err != nil {
 		return releaseChange{}, writableHint(dir, err)
 	}
-	stage := joinPath(dir, stamp)
-	if exists(stage) {
-		return releaseChange{}, fmt.Errorf("%s already exists; try again in a second", stage)
+	finalDir := joinPath(dir, stamp)
+	if exists(finalDir) {
+		return releaseChange{}, fmt.Errorf("%s already exists; try again in a second", finalDir)
 	}
-	if err := os.Mkdir(stage, 0o777); err != nil {
+	staging, err := os.MkdirTemp(dir, ".staging-*")
+	if err != nil {
 		return releaseChange{}, writableHint(dir, err)
 	}
-	installed := joinPath(stage, name)
+	cleanupStaging := true
+	defer func() {
+		if cleanupStaging {
+			os.RemoveAll(staging)
+		}
+	}()
+	installed := joinPath(staging, name)
 	if err := copyFile(binary, installed); err != nil {
 		return releaseChange{}, err
 	}
@@ -161,14 +176,44 @@ func installRelease(dir, name, binary, stamp string) (releaseChange, error) {
 		return releaseChange{}, ioError(err)
 	}
 	previous := currentReleaseName(dir)
+	if err := os.WriteFile(joinPath(staging, previousReleaseFile), []byte(previous+"\n"), 0o644); err != nil {
+		return releaseChange{}, ioError(err)
+	}
+	if err := os.Rename(staging, finalDir); err != nil {
+		return releaseChange{}, writableHint(dir, err)
+	}
+	cleanupStaging = false
 	if err := pointCurrent(dir, stamp); err != nil {
 		return releaseChange{}, err
 	}
 	return releaseChange{current: stamp, previous: previous}, nil
 }
 
-// rollbackRelease points current at the newest release older than it.
+// rollbackRelease points current at the recorded predecessor of the active
+// release, falling back to the lexicographically newest older release.
 func rollbackRelease(dir string) (releaseChange, error) {
+	return rollbackReleaseFor(dir, "")
+}
+
+func validateReleaseExecutable(releasePath, expectedName string) error {
+	if !isDir(releasePath) {
+		return fmt.Errorf("release directory does not exist: %s", releasePath)
+	}
+	if expectedName == "" {
+		return nil
+	}
+	binPath := joinPath(releasePath, expectedName)
+	info, err := os.Stat(binPath)
+	if err != nil {
+		return fmt.Errorf("release executable missing: %s", binPath)
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
+		return fmt.Errorf("release executable is not an executable regular file: %s", binPath)
+	}
+	return nil
+}
+
+func rollbackReleaseFor(dir, expectedName string) (releaseChange, error) {
 	listing, err := listReleases(dir)
 	if err != nil {
 		return releaseChange{}, err
@@ -177,14 +222,30 @@ func rollbackRelease(dir string) (releaseChange, error) {
 		return releaseChange{}, fmt.Errorf("%s has no current release", dir)
 	}
 	target := ""
-	for i := len(listing.releases) - 1; i >= 0; i-- {
-		if listing.releases[i] < listing.current {
-			target = listing.releases[i]
-			break
+	metaPath := joinPath(joinPath(dir, listing.current), previousReleaseFile)
+	if raw, err := readText(metaPath); err == nil {
+		recorded := strings.TrimSpace(raw)
+		if recorded == "" {
+			return releaseChange{}, fmt.Errorf("no release recorded before %s in %s", listing.current, dir)
+		}
+		target = recorded
+	} else {
+		for i := len(listing.releases) - 1; i >= 0; i-- {
+			candidate := listing.releases[i]
+			if candidate >= listing.current {
+				continue
+			}
+			if validateReleaseExecutable(joinPath(dir, candidate), expectedName) == nil {
+				target = candidate
+				break
+			}
 		}
 	}
 	if target == "" {
 		return releaseChange{}, fmt.Errorf("no release older than %s in %s", listing.current, dir)
+	}
+	if err := validateReleaseExecutable(joinPath(dir, target), expectedName); err != nil {
+		return releaseChange{}, fmt.Errorf("cannot roll back to %s: %w", target, err)
 	}
 	if err := pointCurrent(dir, target); err != nil {
 		return releaseChange{}, err

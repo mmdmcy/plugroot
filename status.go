@@ -4,6 +4,7 @@ package main
 // them.
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -123,42 +124,83 @@ func serviceStatus(s Service) (string, string) {
 	return "unknown", "unknown kind " + s.Kind
 }
 
+type dockerInspectState struct {
+	Running bool   `json:"Running"`
+	Paused  bool   `json:"Paused"`
+	Status  string `json:"Status"`
+	Health  *struct {
+		Status string `json:"Status"`
+	} `json:"Health"`
+}
+
 func composeStatus(s Service) (string, string) {
 	if len(s.Containers) == 0 {
 		return "unknown", "no containers listed"
 	}
-	online := 0
+	healthy := 0
+	unhealthy := 0
+	starting := 0
+	inspectFailed := 0
 	var details []string
 	for _, container := range s.Containers {
-		out := runCommand("docker", []string{"inspect", "--format", "{{json .State}}", container}, "", nil)
-		if out.Code != 0 {
-			details = append(details, container+": missing")
+		code, stdout, stderr := runCommandSplit("docker", []string{"inspect", "--format", "{{json .State}}", container}, "", nil)
+		if code != 0 {
+			errLower := asciiLower(stderr + " " + stdout)
+			if strings.Contains(errLower, "no such object") || strings.Contains(errLower, "no such container") || stderr == "" {
+				details = append(details, container+": missing")
+			} else {
+				inspectFailed++
+				details = append(details, container+": inspect failed")
+			}
 			continue
 		}
-		var state map[string]any
-		if json.Unmarshal([]byte(out.Text), &state) != nil {
-			state = nil
+		var state dockerInspectState
+		if err := json.Unmarshal([]byte(stdout), &state); err != nil {
+			inspectFailed++
+			details = append(details, container+": invalid inspect state")
+			continue
 		}
-		if running, _ := state["Running"].(bool); running {
-			online++
-			health, _ := state["Health"].(map[string]any)
-			if status, ok := health["Status"].(string); ok {
-				details = append(details, container+": "+status)
+		if state.Paused {
+			details = append(details, container+": paused")
+			continue
+		}
+		if state.Running {
+			if state.Health != nil && state.Health.Status != "" {
+				switch state.Health.Status {
+				case "healthy":
+					healthy++
+					details = append(details, container+": healthy")
+				case "unhealthy":
+					unhealthy++
+					details = append(details, container+": unhealthy")
+				case "starting":
+					starting++
+					details = append(details, container+": starting")
+				default:
+					unhealthy++
+					details = append(details, container+": "+state.Health.Status)
+				}
 			} else {
+				healthy++
 				details = append(details, container+": running")
 			}
 			continue
 		}
-		status, ok := state["Status"].(string)
-		if !ok {
+		status := state.Status
+		if status == "" {
 			status = "stopped"
 		}
 		details = append(details, container+": "+status)
 	}
 	state := "offline"
-	if online == len(s.Containers) {
+	switch {
+	case unhealthy > 0:
+		state = "unhealthy"
+	case healthy == len(s.Containers):
 		state = "online"
-	} else if online > 0 {
+	case inspectFailed == len(s.Containers):
+		state = "unknown"
+	case healthy > 0 || starting > 0:
 		state = "partial"
 	}
 	return state, strings.Join(details, ", ")
@@ -215,31 +257,32 @@ func portStatus(host string, port uint16) (string, string) {
 	if port == 0 {
 		return "unknown", "missing port"
 	}
-	target := fmt.Sprintf("%s:%d", host, port)
+	target := net.JoinHostPort(host, fmt.Sprint(port))
+	ctx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
+	defer cancel()
 	var ips []net.IP
 	if ip := net.ParseIP(host); ip != nil {
 		ips = []net.IP{ip}
 	} else {
-		found, err := net.LookupIP(host)
+		found, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
 		if err != nil {
 			return "unknown", target + " did not resolve"
 		}
 		ips = found
 	}
-	var v4 net.IP
+	if len(ips) == 0 {
+		return "unknown", target + " has no IP address"
+	}
+	dialer := net.Dialer{Timeout: 700 * time.Millisecond}
+	var lastErr error
 	for _, ip := range ips {
-		if ip.To4() != nil && !strings.Contains(host, ":") {
-			v4 = ip.To4()
-			break
+		addr := net.JoinHostPort(ip.String(), fmt.Sprint(port))
+		conn, err := dialer.DialContext(ctx, "tcp", addr)
+		if err == nil {
+			conn.Close()
+			return "online", target + " accepts connections"
 		}
+		lastErr = err
 	}
-	if v4 == nil {
-		return "unknown", target + " has no IPv4 address"
-	}
-	conn, err := net.DialTimeout("tcp4", net.JoinHostPort(v4.String(), fmt.Sprint(port)), 700*time.Millisecond)
-	if err != nil {
-		return "offline", fmt.Sprintf("%s closed (%s)", target, errorKind(err))
-	}
-	conn.Close()
-	return "online", target + " accepts connections"
+	return "offline", fmt.Sprintf("%s closed (%s)", target, errorKind(lastErr))
 }

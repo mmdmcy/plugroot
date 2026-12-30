@@ -22,6 +22,10 @@ func renderWebLogin(ctx *Context, message string) string {
 }
 
 func renderWeb(ctx *Context) string {
+	return renderWebWithCSRF(ctx, "")
+}
+
+func renderWebWithCSRF(ctx *Context, csrfToken string) string {
 	rows := statusRows(ctx)
 	total, online, attention, idle := len(rows), 0, 0, 0
 	for _, row := range rows {
@@ -36,6 +40,10 @@ func renderWeb(ctx *Context) string {
 	}
 	hostName := deref(ctx.hostField(func(h *HostConfig) *string { return h.Name }), "plugroot-host")
 	privateIP := deref(ctx.hostField(func(h *HostConfig) *string { return h.PrivateIP }), "127.0.0.1")
+	csrfInput := ""
+	if csrfToken != "" {
+		csrfInput = `<input type="hidden" name="_csrf" value="` + htmlEscape(csrfToken) + `">`
+	}
 	return strings.NewReplacer(
 		"{{HOST}}", htmlEscape(hostName),
 		"{{TOTAL}}", fmt.Sprint(total),
@@ -44,11 +52,16 @@ func renderWeb(ctx *Context) string {
 		"{{ONLINE}}", fmt.Sprint(online),
 		"{{ATTENTION}}", fmt.Sprint(attention),
 		"{{IDLE}}", fmt.Sprint(idle),
-		"{{SERVICES}}", renderWebServiceLists(rows),
+		"{{CSRF_INPUT}}", csrfInput,
+		"{{SERVICES}}", renderWebServiceListsWithCSRF(rows, csrfToken),
 	).Replace(pageTemplate)
 }
 
 func renderWebServiceLists(rows []StatusRow) string {
+	return renderWebServiceListsWithCSRF(rows, "")
+}
+
+func renderWebServiceListsWithCSRF(rows []StatusRow, csrfToken string) string {
 	if len(rows) == 0 {
 		return `<section class="empty"><h2>No Services</h2><p>Add service entries to plugroot.toml or the private overlay to populate this overview.</p></section>`
 	}
@@ -74,7 +87,7 @@ func renderWebServiceLists(rows []StatusRow) string {
 	cards := func(list []StatusRow) string {
 		var b strings.Builder
 		for _, row := range list {
-			b.WriteString(renderWebService(row))
+			b.WriteString(renderWebServiceWithCSRF(row, csrfToken))
 		}
 		return b.String()
 	}
@@ -89,10 +102,18 @@ func renderWebServiceLists(rows []StatusRow) string {
 }
 
 func renderWebService(row StatusRow) string {
+	return renderWebServiceWithCSRF(row, "")
+}
+
+func renderWebServiceWithCSRF(row StatusRow, csrfToken string) string {
+	csrfInput := ""
+	if csrfToken != "" {
+		csrfInput = `<input type="hidden" name="_csrf" value="` + htmlEscape(csrfToken) + `">`
+	}
 	var actions strings.Builder
 	for _, action := range row.Controls {
-		fmt.Fprintf(&actions, `<form method="post" action="/api/action/%s/%s"><button>%s</button></form>`,
-			htmlEscape(row.ID), htmlEscape(action), htmlEscape(action))
+		fmt.Fprintf(&actions, `<form method="post" action="/api/action/%s/%s">%s<button>%s</button></form>`,
+			htmlEscape(row.ID), htmlEscape(action), csrfInput, htmlEscape(action))
 	}
 	actionHTML := actions.String()
 	if actionHTML == "" {

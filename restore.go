@@ -193,6 +193,9 @@ func findRestoreArchive(source string) (string, error) {
 	var candidates []candidate
 	for _, entry := range entries {
 		path := joinPath(source, entry.Name())
+		if !isFile(path) {
+			continue
+		}
 		kind, ok := classifyRestoreArchive(path)
 		if !ok {
 			continue
@@ -296,8 +299,13 @@ func printRestorePlan(plan *restorePlan, checkOnly bool) error {
 	if err := validateRestoreTargets(plan); err != nil {
 		return err
 	}
+	var problems []string
 	for _, path := range []string{plan.codeRoot, plan.stateRoot, "/var/lib/plugroot"} {
-		fmt.Printf("target %s: %s\n", path, pick(exists(path), "exists", "clear"))
+		occupied := exists(path)
+		fmt.Printf("target %s: %s\n", path, pick(occupied, "exists", "clear"))
+		if occupied {
+			problems = append(problems, "target already exists: "+path)
+		}
 	}
 	tools := []string{"tar", "zstd", "systemctl"}
 	if plan.kind == restoreEncrypted {
@@ -306,7 +314,11 @@ func printRestorePlan(plan *restorePlan, checkOnly bool) error {
 	tools = append(tools, "git", "docker")
 	fmt.Println("tools:")
 	for _, tool := range tools {
-		fmt.Printf("  - %s: %s\n", tool, pick(programAvailable(tool), "found", "missing"))
+		found := programAvailable(tool)
+		fmt.Printf("  - %s: %s\n", tool, pick(found, "found", "missing"))
+		if !found && (tool == "tar" || tool == "zstd" || tool == "gpg") {
+			problems = append(problems, "required tool missing: "+tool)
+		}
 	}
 	compose := runCommand("docker", []string{"compose", "version"}, "", nil)
 	fmt.Printf("  - docker compose: %s\n", pick(compose.Code == 0, "found", "missing"))
@@ -315,6 +327,9 @@ func printRestorePlan(plan *restorePlan, checkOnly bool) error {
 	fmt.Printf("  2. plugroot restore %s\n", plan.archive)
 	fmt.Println("  3. plugroot restore finish")
 	fmt.Println("  4. plugroot doctor")
+	if checkOnly && len(problems) > 0 {
+		return fmt.Errorf("restore preflight failed: %s", strings.Join(problems, "; "))
+	}
 	return nil
 }
 
@@ -344,7 +359,7 @@ func restoreArchiveRoots(plan *restorePlan) ([2]string, error) {
 	return [2]string{codeRoot, stateRoot}, nil
 }
 
-func runRestorePlan(plan *restorePlan) (int, error) {
+func runRestorePlan(plan *restorePlan) (exitCode int, retErr error) {
 	if !isRoot() {
 		return 0, errors.New("restore requires root; the installed plugroot launcher will use sudo automatically")
 	}
@@ -372,12 +387,20 @@ func runRestorePlan(plan *restorePlan) (int, error) {
 		fmt.Fprintln(os.Stderr, "restore cancelled")
 		return 2, nil
 	}
-	tarPath, tempTar := plan.archive, ""
+	tarPath := plan.archive
 	if plan.kind == restoreEncrypted {
-		tempTar = joinPath(tempDir(), fmt.Sprintf("plugroot-restore-%s.tar.zst", emergencyTimestamp()))
+		workDir, err := os.MkdirTemp("", "plugroot-restore-*")
+		if err != nil {
+			return 0, ioError(err)
+		}
+		defer func() {
+			if rmErr := os.RemoveAll(workDir); rmErr != nil && retErr == nil {
+				retErr = fmt.Errorf("failed to clean up temporary restore directory %s: %w", workDir, ioError(rmErr))
+			}
+		}()
+		tempTar := joinPath(workDir, "restore.tar.zst")
 		out := runCommand("gpg", []string{"--decrypt", "--output", tempTar, plan.archive}, "", nil)
 		if out.Code != 0 {
-			os.Remove(tempTar)
 			return 0, fmt.Errorf("gpg decrypt failed: %s", out.Text)
 		}
 		tarPath = tempTar
@@ -395,9 +418,6 @@ func runRestorePlan(plan *restorePlan) (int, error) {
 	out := runCommand("tar", []string{"--zstd", "-xpf", tarPath, "-C", "/", roots[0], roots[1]}, "", nil)
 	if out.Code != 0 {
 		return 0, fmt.Errorf("tar extract failed: %s", out.Text)
-	}
-	if tempTar != "" {
-		os.Remove(tempTar)
 	}
 	if !exists("/var/lib/plugroot") {
 		if err := os.Symlink(plan.stateRoot, "/var/lib/plugroot"); err != nil {
@@ -430,7 +450,11 @@ func cmdRestoreFinish(root string, args []string) (int, error) {
 		return 0, err
 	}
 	fmt.Println("previewing apply")
-	printCmdOutput(runCommand(bin, []string{"--root", root, "apply", "--dry-run"}, "", nil))
+	preview := runCommand(bin, []string{"--root", root, "apply", "--dry-run"}, "", nil)
+	printCmdOutput(preview)
+	if preview.Code != 0 {
+		return 0, fmt.Errorf("apply preview failed with exit code %d", preview.Code)
+	}
 	confirmed, err := confirmPhrase("APPLY", "Type APPLY to install units and start services")
 	if err != nil {
 		return 0, err

@@ -21,6 +21,13 @@ replication.
 - service data and SQLite databases under the state root
 - selected host config and inventory for reference
 
+> **Live database consistency note:** `plugroot backup` archives the live
+> filesystem directly without quiescing running services or taking database
+> snapshots. For active SQLite or RDBMS services, stop writers or run
+> database-native backup hooks (e.g. `sqlite3 .backup` or `pg_dump`) into the
+> state root before running `plugroot backup`, and verify restored databases
+> on a disposable host.
+
 It does not carry a cloned operating system. A fresh host still needs base
 packages such as Git, GPG, Zstandard, Docker with the Compose plugin, systemd,
 Tailscale when used, and any desktop/remote-access packages you expect.

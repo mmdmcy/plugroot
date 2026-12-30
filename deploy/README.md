@@ -31,7 +31,10 @@ manages: Forgejo (git), Jellyfin (media), Navidrome (music), RustDesk relay
 1. State root must exist: `/opt/plugroot-state` with `services/`, `media/`,
    `releases/`, `.env`. (Migration: rsync from the previous host.)
 2. Merge `env.example` keys into `/opt/plugroot-state/.env`, set `TAILNET_IP`
-   and `FORGEJO_DOMAIN` for the new host.
+   and `FORGEJO_DOMAIN` for the new host. Ports default to `127.0.0.1` when
+   `TAILNET_IP` or `MEDIA_BIND_IP` is unset. Create a dedicated Forgejo env
+   file at `/opt/plugroot-state/services/forgejo/forgejo.env` (or override
+   `FORGEJO_ENV_FILE`) containing only Forgejo-specific variables.
 3. Start the stack:
 
    ```bash

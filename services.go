@@ -5,11 +5,13 @@ package main
 import (
 	"fmt"
 	"os"
+	"strings"
+	"time"
 )
 
 func cmdAction(ctx *Context, action string, args []string) (int, error) {
-	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "missing service target")
+	if len(args) != 1 || strings.HasPrefix(args[0], "-") {
+		fmt.Fprintf(os.Stderr, "usage: plugroot %s <service|all>\n", action)
 		return 2, nil
 	}
 	target := args[0]
@@ -18,13 +20,14 @@ func cmdAction(ctx *Context, action string, args []string) (int, error) {
 		fmt.Fprintf(os.Stderr, "unknown service: %s\n", target)
 		return 2, nil
 	}
-	final := 0
 	for _, s := range services {
 		if !hasControl(s, action) {
 			fmt.Fprintf(os.Stderr, "%s does not allow `%s`\n", s.ID, action)
-			final = 2
-			continue
+			return 2, nil
 		}
+	}
+	final := 0
+	for _, s := range services {
 		fmt.Printf("==> %s %s\n", s.ID, action)
 		var out CmdOutput
 		if action == "logs" {
@@ -62,33 +65,60 @@ func composeArgs(ctx *Context, s Service) ([]string, bool) {
 // composeEnvValues is every environment value plus the service's env_file,
 // passed to docker compose through its environment, never as --env-file.
 func composeEnvValues(ctx *Context, s Service) map[string]string {
+	values, _ := composeEnvValuesStrict(ctx, s)
+	return values
+}
+
+func composeEnvValuesStrict(ctx *Context, s Service) (map[string]string, error) {
 	values := make(map[string]string, len(ctx.EnvValues))
 	for key, value := range ctx.EnvValues {
 		values[key] = value
 	}
 	if s.EnvFile != nil {
-		for key, value := range loadEnvFile(resolvePath(ctx.Root, *s.EnvFile)) {
+		extra, err := loadEnvFileStrict(resolvePath(ctx.Root, *s.EnvFile))
+		if err != nil {
+			return nil, err
+		}
+		for key, value := range extra {
 			values[key] = value
 		}
 	}
-	return values
+	return values, nil
 }
 
 func logsFor(ctx *Context, s Service) CmdOutput {
+	return logsForWithTimeout(ctx, s, 0)
+}
+
+func logsForWithTimeout(ctx *Context, s Service, timeout time.Duration) CmdOutput {
 	switch s.Kind {
 	case "compose":
 		args, ok := composeArgs(ctx, s)
 		if !ok {
 			return CmdOutput{Code: 2, Text: "compose service is missing path"}
 		}
+		envs, err := composeEnvValuesStrict(ctx, s)
+		if err != nil {
+			return CmdOutput{Code: 1, Text: err.Error()}
+		}
 		args = append(args, "logs", "--tail", "200", "--no-color")
-		return runCommandWithEnvValues("docker", args, "", composeEnvValues(ctx, s))
+		if timeout > 0 {
+			return runCommandTimeout(timeout, "docker", args, "", envs)
+		}
+		return runCommandWithEnvValues("docker", args, "", envs)
 	case "systemd":
+		if timeout > 0 {
+			return runCommandTimeout(timeout, "journalctl", []string{"-u", deref(s.Unit, ""), "-n", "200", "--no-pager"}, "", nil)
+		}
 		return runCommand("journalctl", []string{"-u", deref(s.Unit, ""), "-n", "200", "--no-pager"}, "", nil)
 	case "user-systemd":
 		prefix, ok := userSystemdPrefix(deref(s.User, ""))
 		if !ok {
 			return CmdOutput{Code: 2, Text: "user not found"}
+		}
+		if timeout > 0 {
+			full := append(append(append([]string{}, prefix[1:]...), "journalctl"), "--user", "-u", deref(s.Unit, ""), "-n", "200", "--no-pager")
+			return runCommandTimeout(timeout, prefix[0], full, "", nil)
 		}
 		return runPrefixedCommand(prefix, "journalctl", []string{"--user", "-u", deref(s.Unit, ""), "-n", "200", "--no-pager"})
 	}
@@ -96,11 +126,19 @@ func logsFor(ctx *Context, s Service) CmdOutput {
 }
 
 func runFixedAction(ctx *Context, s Service, action string) CmdOutput {
+	return runFixedActionWithTimeout(ctx, s, action, 0)
+}
+
+func runFixedActionWithTimeout(ctx *Context, s Service, action string, timeout time.Duration) CmdOutput {
 	switch s.Kind {
 	case "compose":
 		args, ok := composeArgs(ctx, s)
 		if !ok {
 			return CmdOutput{Code: 2, Text: "compose service is missing path"}
+		}
+		envs, err := composeEnvValuesStrict(ctx, s)
+		if err != nil {
+			return CmdOutput{Code: 1, Text: err.Error()}
 		}
 		switch action {
 		case "start":
@@ -112,12 +150,18 @@ func runFixedAction(ctx *Context, s Service, action string) CmdOutput {
 		default:
 			return CmdOutput{Code: 2, Text: "unsupported action " + action}
 		}
-		return runCommandWithEnvValues("docker", args, "", composeEnvValues(ctx, s))
+		if timeout > 0 {
+			return runCommandTimeout(timeout, "docker", args, "", envs)
+		}
+		return runCommandWithEnvValues("docker", args, "", envs)
 	case "systemd":
 		switch action {
 		case "start", "stop", "restart":
 		default:
 			return CmdOutput{Code: 2, Text: "unsupported action " + action}
+		}
+		if timeout > 0 {
+			return runCommandTimeout(timeout, "systemctl", []string{action, deref(s.Unit, "")}, "", nil)
 		}
 		return runCommand("systemctl", []string{action, deref(s.Unit, "")}, "", nil)
 	case "user-systemd":
@@ -129,6 +173,10 @@ func runFixedAction(ctx *Context, s Service, action string) CmdOutput {
 		case "start", "stop", "restart":
 		default:
 			return CmdOutput{Code: 2, Text: "unsupported action " + action}
+		}
+		if timeout > 0 {
+			full := append(append(append([]string{}, prefix[1:]...), "systemctl"), "--user", action, deref(s.Unit, ""))
+			return runCommandTimeout(timeout, prefix[0], full, "", nil)
 		}
 		return runPrefixedCommand(prefix, "systemctl", []string{"--user", action, deref(s.Unit, "")})
 	}

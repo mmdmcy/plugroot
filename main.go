@@ -114,6 +114,10 @@ func parseGlobalArgs(args []string) (string, []string, error) {
 		}
 		root = cwd
 	}
+	root, err := absoluteCleanPath(root)
+	if err != nil {
+		return "", nil, err
+	}
 	return root, rest, nil
 }
 

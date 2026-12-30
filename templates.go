@@ -102,11 +102,11 @@ main{padding:10px max(10px,env(safe-area-inset-right)) max(16px,env(safe-area-in
 .empty{border:1px solid var(--line);border-radius:8px;padding:14px;background:var(--panel)}
 .empty p{margin-top:8px;color:var(--muted)}
 @media (max-width:760px){.hero{grid-template-columns:1fr}.facts{grid-template-columns:repeat(4,minmax(0,1fr))}}
-@media (max-width:430px){body{font-size:12px}header{min-height:42px}h1{font-size:18px}main{padding-top:7px}.toplink,.top-actions button{min-height:27px;padding:4px 7px}.hero{gap:6px;margin-bottom:6px}.hero-main{display:none}.facts{grid-template-columns:repeat(4,minmax(0,1fr));gap:4px}.fact{min-height:38px;padding:5px}.fact strong{font-size:15px}.fact span{font-size:9px}.services{margin-top:6px}.list-head{display:none}.unlinked{margin-top:12px;padding-top:8px}.unlinked .list-head{display:flex}.grid{grid-template-columns:1fr;gap:4px}.svc-row{min-height:48px;padding:5px 6px}.launch{min-height:38px;padding:5px 9px}.svc-more{display:none}}
+@media (max-width:430px){body{font-size:12px}header{min-height:42px}h1{font-size:18px}main{padding-top:7px}.toplink,.top-actions button{min-height:27px;padding:4px 7px}.hero{gap:6px;margin-bottom:6px}.hero-main{display:none}.facts{grid-template-columns:repeat(4,minmax(0,1fr));gap:4px}.fact{min-height:38px;padding:5px}.fact strong{font-size:15px}.fact span{font-size:9px}.services{margin-top:6px}.list-head{display:none}.unlinked{margin-top:12px;padding-top:8px}.unlinked .list-head{display:flex}.grid{grid-template-columns:1fr;gap:4px}.svc-row{min-height:48px;padding:5px 6px}.launch{min-height:38px;padding:5px 9px}.svc-more summary{min-height:34px;display:flex;align-items:center;justify-content:space-between;padding:6px 8px}.actions button{min-height:36px;padding:6px 10px}}
 </style>
 </head>
 <body>
-<header><h1>Plugroot</h1><div class="top-actions"><a class="toplink" href="/api/status">json</a><form method="post" action="/logout"><button type="submit">log out</button></form></div></header>
+<header><h1>Plugroot</h1><div class="top-actions"><a class="toplink" href="/api/status">json</a><form method="post" action="/logout">{{CSRF_INPUT}}<button type="submit">log out</button></form></div></header>
 <main>
 <section class="hero">
   <div class="hero-main">

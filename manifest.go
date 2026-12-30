@@ -4,6 +4,7 @@ package main
 // files and the application context.
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -99,7 +100,11 @@ func loadContext(root string) (*Context, error) {
 			merged[key] = value
 		}
 	}
-	for key, value := range loadEnvFile(joinPath(root, ".env")) {
+	codeEnv, err := loadEnvFileStrict(joinPath(root, ".env"))
+	if err != nil {
+		return nil, err
+	}
+	for key, value := range codeEnv {
 		merged[key] = value
 	}
 	mainPath := joinPath(root, "plugroot.toml")
@@ -108,7 +113,11 @@ func loadContext(root string) (*Context, error) {
 		return nil, err
 	}
 	stateRoot := stateRootForManifest(root, manifest)
-	for key, value := range loadEnvFile(joinPath(stateRoot, ".env")) {
+	stateEnv, err := loadEnvFileStrict(joinPath(stateRoot, ".env"))
+	if err != nil {
+		return nil, err
+	}
+	for key, value := range stateEnv {
 		merged[key] = value
 	}
 	if manifest, err = loadManifestFile(mainPath, merged); err != nil {
@@ -172,10 +181,26 @@ func (c *Context) hostField(get func(*HostConfig) *string) *string {
 
 // loadEnvFile reads KEY=VALUE lines; a missing or unreadable file is empty.
 func loadEnvFile(path string) map[string]string {
+	values, err := loadEnvFileStrict(path)
+	if err != nil {
+		return map[string]string{}
+	}
+	return values
+}
+
+// loadEnvFileStrict reads KEY=VALUE lines. A missing file returns an empty
+// map with nil error; permission, decoding, and I/O errors are returned.
+func loadEnvFileStrict(path string) (map[string]string, error) {
 	values := map[string]string{}
+	if _, err := os.Stat(path); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return values, nil
+		}
+		return nil, fmt.Errorf("cannot access env file %s: %w", path, ioError(err))
+	}
 	raw, err := readText(path)
 	if err != nil {
-		return values
+		return nil, fmt.Errorf("cannot read env file %s: %w", path, err)
 	}
 	for _, rawLine := range rustLines(raw) {
 		line := strings.TrimSpace(rawLine)
@@ -186,7 +211,7 @@ func loadEnvFile(path string) map[string]string {
 		value = strings.Trim(strings.Trim(strings.TrimSpace(value), `"`), "'")
 		values[strings.TrimSpace(key)] = value
 	}
-	return values
+	return values, nil
 }
 
 func loadManifestFile(path string, env map[string]string) (*Manifest, error) {

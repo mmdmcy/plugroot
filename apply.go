@@ -141,7 +141,7 @@ func cmdApply(ctx *Context, args []string) (int, error) {
 }
 
 func cmdRepos(ctx *Context, args []string) (int, error) {
-	if len(args) > 0 && args[0] == "sync" {
+	if len(args) == 1 && args[0] == "sync" {
 		for _, r := range ctx.Manifest.Repo {
 			fmt.Printf("syncing %s -> %s\n", r.ID, r.Path)
 			if err := syncRepo(r); err != nil {
@@ -213,7 +213,8 @@ func applyFile(ctx *Context, f ManagedFile) error {
 	return applyOwnerMode(f.Target, f.Owner, f.Mode)
 }
 
-// copyFile is Rust's fs::copy: the contents and the permission bits.
+// copyFile atomically copies source's contents and permission bits to target,
+// refusing to truncate identical source and destination files.
 func copyFile(source, target string) error {
 	in, err := os.Open(source)
 	if err != nil {
@@ -227,10 +228,28 @@ func copyFile(source, target string) error {
 	if !info.Mode().IsRegular() {
 		return errors.New("the source path is neither a regular file nor a symlink to a regular file")
 	}
-	out, err := os.OpenFile(target, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, info.Mode().Perm())
+	if dstInfo, err := os.Stat(target); err == nil {
+		if os.SameFile(info, dstInfo) {
+			return kindError{errInvalidInput, fmt.Sprintf("refusing to copy %s onto itself", target)}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return ioError(err)
+	}
+	parent, ok := parentPath(target)
+	if !ok || parent == "" {
+		parent = "."
+	}
+	out, err := os.CreateTemp(parent, ".plugroot-copy-*")
 	if err != nil {
 		return ioError(err)
 	}
+	tmpPath := out.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			os.Remove(tmpPath)
+		}
+	}()
 	if _, err := io.Copy(out, in); err != nil {
 		out.Close()
 		return ioError(err)
@@ -239,7 +258,18 @@ func copyFile(source, target string) error {
 		out.Close()
 		return ioError(err)
 	}
-	return ioError(out.Close())
+	if err := out.Sync(); err != nil {
+		out.Close()
+		return ioError(err)
+	}
+	if err := out.Close(); err != nil {
+		return ioError(err)
+	}
+	if err := os.Rename(tmpPath, target); err != nil {
+		return ioError(err)
+	}
+	cleanup = false
+	return nil
 }
 
 func applySymlink(ctx *Context, link ManagedSymlink) error {

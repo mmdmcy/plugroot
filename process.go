@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -12,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 	"unicode/utf8"
 )
 
@@ -292,11 +294,114 @@ func userSystemdPrefix(user string) ([]string, bool) {
 	return append([]string{"runuser", "-u", user, "--"}, envArgs...), true
 }
 
+// runCommandSplit runs a program and returns exit code, trimmed stdout, and trimmed stderr separately.
+func runCommandSplit(program string, args []string, cwd string, envs [][2]string) (int, string, string) {
+	cmd := exec.Command(program, args...)
+	if cwd != "" {
+		cmd.Dir = cwd
+	}
+	if len(envs) > 0 {
+		cmd.Env = os.Environ()
+		for _, kv := range envs {
+			cmd.Env = append(cmd.Env, kv[0]+"="+kv[1])
+			if kv[0] == "PATH" {
+				cmd.Path = lookPathIn(program, kv[1])
+				cmd.Err = nil
+			}
+		}
+	}
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	var exit *exec.ExitError
+	if err != nil && !errors.As(err, &exit) {
+		return 127, "", startError(err)
+	}
+	code := 0
+	if exit != nil {
+		code = exit.ExitCode()
+		if code < 0 {
+			code = 1
+		}
+	}
+	return code, strings.TrimSpace(lossyUTF8(stdout.Bytes())), strings.TrimSpace(lossyUTF8(stderr.Bytes()))
+}
+
+const maxCommandOutput = 1 << 20
+
+type cappedBuffer struct {
+	buf bytes.Buffer
+	max int
+	cut bool
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	origLen := len(p)
+	remain := c.max - c.buf.Len()
+	if remain <= 0 {
+		c.cut = true
+		return origLen, nil
+	}
+	if len(p) > remain {
+		c.buf.Write(p[:remain])
+		c.cut = true
+		return origLen, nil
+	}
+	c.buf.Write(p)
+	return origLen, nil
+}
+
+// runCommandTimeout runs a program with a context timeout and capped output.
+func runCommandTimeout(timeout time.Duration, program string, args []string, cwd string, envs map[string]string) CmdOutput {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, program, args...)
+	if cwd != "" {
+		cmd.Dir = cwd
+	}
+	if len(envs) > 0 {
+		cmd.Env = os.Environ()
+		for key, value := range envs {
+			cmd.Env = append(cmd.Env, key+"="+value)
+		}
+		if path, ok := envs["PATH"]; ok {
+			cmd.Path = lookPathIn(program, path)
+			cmd.Err = nil
+		}
+	}
+	stdout := &cappedBuffer{max: maxCommandOutput}
+	stderr := &cappedBuffer{max: maxCommandOutput}
+	cmd.Stdout, cmd.Stderr = stdout, stderr
+	err := cmd.Run()
+	if ctx.Err() == context.DeadlineExceeded {
+		return CmdOutput{Code: 124, Text: "command timed out after " + timeout.String()}
+	}
+	var exit *exec.ExitError
+	if err != nil && !errors.As(err, &exit) {
+		return CmdOutput{Code: 127, Text: startError(err)}
+	}
+	code := 0
+	if exit != nil {
+		code = exit.ExitCode()
+		if code < 0 {
+			code = 1
+		}
+	}
+	text := lossyUTF8(stdout.buf.Bytes()) + lossyUTF8(stderr.buf.Bytes())
+	if stdout.cut || stderr.cut {
+		text += "\n[output truncated]"
+	}
+	return CmdOutput{Code: code, Text: strings.TrimSpace(text)}
+}
+
 // gitDirtyDetails is `git status --porcelain` for a checkout, at most 20
-// lines; "" when clean or not in a checkout.
+// lines; "" when clean. Returns an error when path is missing or not a checkout.
 func gitDirtyDetails(path string) (string, error) {
+	if !exists(path) {
+		return "", fmt.Errorf("checkout path does not exist: %s", path)
+	}
 	if _, ok := nearestGitRoot(path); !ok {
-		return "", nil
+		return "", fmt.Errorf("not a git checkout: %s", path)
 	}
 	out := runCommand("git", []string{"-C", path, "status", "--porcelain=v1"}, "", nil)
 	if out.Code != 0 {

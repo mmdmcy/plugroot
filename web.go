@@ -15,6 +15,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -219,20 +221,23 @@ func parseRustIP(host string) net.IP {
 // would leave a non-loopback bind without a password, the last good manifest
 // stays and the reason is logged once.
 type webContext struct {
-	root    string
-	binds   []string
-	mu      sync.Mutex
-	ctx     *Context
-	lastErr string
+	root     string
+	binds    []string
+	mu       sync.Mutex
+	ctx      *Context
+	lastErr  string
+	svcMu    sync.Mutex
+	svcLocks map[string]*sync.Mutex
+	sem      chan struct{}
 }
 
 func (w *webContext) current() *Context {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	next, err := loadContext(w.root)
 	if err == nil {
 		err = requirePasswordOffLoopback(w.binds, webPassword(next))
 	}
-	w.mu.Lock()
-	defer w.mu.Unlock()
 	if err != nil {
 		if message := err.Error(); message != w.lastErr {
 			fmt.Fprintf(os.Stderr, "warning: manifest not reloaded, serving the last one read: %s\n", message)
@@ -244,21 +249,269 @@ func (w *webContext) current() *Context {
 	return next
 }
 
-func serveWebListener(live *webContext, listener net.Listener) {
-	for {
-		conn, err := listener.Accept()
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "connection error: %s\n", ioError(err))
-			if errors.Is(err, net.ErrClosed) {
-				return
-			}
-			continue
-		}
-		go func() {
-			defer conn.Close()
-			handleHTTP(live.current(), conn)
-		}()
+func (w *webContext) lockService(id string) func() {
+	w.svcMu.Lock()
+	if w.svcLocks == nil {
+		w.svcLocks = map[string]*sync.Mutex{}
 	}
+	mu, ok := w.svcLocks[id]
+	if !ok {
+		mu = &sync.Mutex{}
+		w.svcLocks[id] = mu
+	}
+	w.svcMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
+
+const (
+	webMaxConcurrent = 64
+	webActionTimeout = 30 * time.Second
+)
+
+func serveWebListener(live *webContext, listener net.Listener) {
+	srv := &http.Server{
+		Handler:           live,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    maxHTTPBody,
+	}
+	if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) && !errors.Is(err, net.ErrClosed) {
+		fmt.Fprintf(os.Stderr, "http server error: %s\n", ioError(err))
+	}
+}
+
+func (w *webContext) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
+	if w.sem == nil {
+		w.mu.Lock()
+		if w.sem == nil {
+			w.sem = make(chan struct{}, webMaxConcurrent)
+		}
+		w.mu.Unlock()
+	}
+	select {
+	case w.sem <- struct{}{}:
+		defer func() { <-w.sem }()
+	default:
+		writeHTTPResponse(rw, http.StatusServiceUnavailable, "text/plain", []byte("server busy"))
+		return
+	}
+	ctx := w.current()
+	w.handleHTTPRequest(ctx, rw, r)
+}
+
+func (w *webContext) handleHTTPRequest(ctx *Context, rw http.ResponseWriter, r *http.Request) {
+	method, path := r.Method, r.URL.Path
+	req := httpRequestToWebRequest(r, "")
+	readBody := func() (string, bool) {
+		limited := http.MaxBytesReader(rw, r.Body, maxHTTPBody)
+		raw, err := io.ReadAll(limited)
+		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				writeHTTPResponse(rw, http.StatusRequestEntityTooLarge, "text/plain", []byte("request body too large"))
+			} else {
+				writeHTTPResponse(rw, http.StatusBadRequest, "text/plain", []byte("incomplete request body"))
+			}
+			return "", false
+		}
+		return lossyUTF8(raw), true
+	}
+
+	switch {
+	case method == http.MethodGet && path == "/login":
+		writeHTTPResponse(rw, http.StatusOK, "text/html; charset=utf-8", []byte(renderWebLogin(ctx, "")))
+		return
+	case method == http.MethodPost && path == "/login":
+		if !sameOriginRequest(r) {
+			writeHTTPResponse(rw, http.StatusForbidden, "text/plain", []byte("cross-origin request blocked"))
+			return
+		}
+		body, ok := readBody()
+		if !ok {
+			return
+		}
+		fields := parseFormBody(body)
+		expectedUser := webUser(ctx)
+		expectedPassword := deref(webPassword(ctx), "")
+		userOK := ctEq([]byte(fields["user"]), []byte(expectedUser))
+		passwordOK := ctEq([]byte(fields["password"]), []byte(expectedPassword))
+		if expectedPassword == "" || userOK && passwordOK {
+			rw.Header().Set("Set-Cookie", webSessionCookie(ctx))
+			rw.Header().Set("Cache-Control", "no-store")
+			rw.Header().Set("Location", "/")
+			rw.WriteHeader(http.StatusSeeOther)
+			return
+		}
+		writeHTTPResponse(rw, http.StatusUnauthorized, "text/html; charset=utf-8", []byte(renderWebLogin(ctx, "Wrong username or password.")))
+		return
+	case method == http.MethodPost && path == "/logout":
+		if !sameOriginRequest(r) {
+			writeHTTPResponse(rw, http.StatusForbidden, "text/plain", []byte("cross-origin request blocked"))
+			return
+		}
+		body, ok := readBody()
+		if !ok {
+			return
+		}
+		if !webCSRFValid(ctx, r, body) {
+			writeHTTPResponse(rw, http.StatusForbidden, "text/plain", []byte("invalid csrf token"))
+			return
+		}
+		rw.Header().Set("Set-Cookie", "plugroot_session=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax")
+		rw.Header().Set("Cache-Control", "no-store")
+		rw.Header().Set("Location", "/login")
+		rw.WriteHeader(http.StatusSeeOther)
+		return
+	case method == http.MethodGet && path == "/.well-known/linuxmice/component":
+		writeHTTPResponse(rw, http.StatusOK, "application/json", []byte(prettyJSON(componentStatusJSON(req))))
+		return
+	}
+	if !webAuthorized(ctx, req) {
+		if method == http.MethodGet && path == "/" {
+			rw.Header().Set("Cache-Control", "no-store")
+			rw.Header().Set("Location", "/login")
+			rw.WriteHeader(http.StatusSeeOther)
+		} else {
+			rw.Header().Set("WWW-Authenticate", `Basic realm="Plugroot"`)
+			writeHTTPResponse(rw, http.StatusUnauthorized, "text/plain", []byte("authentication required"))
+		}
+		return
+	}
+	switch {
+	case method == http.MethodGet && path == "/":
+		csrf := webCSRFTokenForRequest(ctx, r)
+		writeHTTPResponse(rw, http.StatusOK, "text/html; charset=utf-8", []byte(renderWebWithCSRF(ctx, csrf)))
+	case method == http.MethodGet && path == "/api/status":
+		writeHTTPResponse(rw, http.StatusOK, "application/json", []byte(statusRowsJSON(statusRows(ctx))))
+	case method == http.MethodPost && strings.HasPrefix(path, "/api/action/"):
+		if !sameOriginRequest(r) {
+			writeHTTPResponse(rw, http.StatusForbidden, "text/plain", []byte("cross-origin request blocked"))
+			return
+		}
+		body, ok := readBody()
+		if !ok {
+			return
+		}
+		if !webCSRFValid(ctx, r, body) {
+			writeHTTPResponse(rw, http.StatusForbidden, "text/plain", []byte("invalid csrf token"))
+			return
+		}
+		segments := strings.Split(trimAllPrefix(path, "/api/action/"), "/")
+		if len(segments) != 2 {
+			writeHTTPResponse(rw, http.StatusBadRequest, "text/plain", []byte("bad action path"))
+			return
+		}
+		id, action := segments[0], segments[1]
+		s, ok := ctx.service(id)
+		if !ok {
+			writeHTTPResponse(rw, http.StatusNotFound, "text/plain", []byte("unknown service"))
+			return
+		}
+		if !hasControl(s, action) {
+			writeHTTPResponse(rw, http.StatusForbidden, "text/plain", []byte("action not allowed"))
+			return
+		}
+		unlock := w.lockService(s.ID)
+		defer unlock()
+		var out CmdOutput
+		if action == "logs" {
+			out = logsForWithTimeout(ctx, s, webActionTimeout)
+		} else {
+			out = runFixedActionWithTimeout(ctx, s, action, webActionTimeout)
+		}
+		code := http.StatusOK
+		if out.Code != 0 {
+			code = http.StatusInternalServerError
+		}
+		writeHTTPResponse(rw, code, "text/plain", []byte(out.Text))
+	default:
+		writeHTTPResponse(rw, http.StatusNotFound, "text/plain", []byte("not found"))
+	}
+}
+
+func httpRequestToWebRequest(r *http.Request, body string) webRequest {
+	headers := make([][2]string, 0, len(r.Header))
+	for name, values := range r.Header {
+		lower := asciiLower(name)
+		for _, v := range values {
+			headers = append(headers, [2]string{lower, strings.TrimSpace(v)})
+		}
+	}
+	return webRequest{method: r.Method, path: r.URL.Path, headers: headers, body: body}
+}
+
+func writeHTTPResponse(rw http.ResponseWriter, status int, contentType string, body []byte) {
+	rw.Header().Set("Content-Type", contentType)
+	rw.Header().Set("Cache-Control", "no-store")
+	rw.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	rw.WriteHeader(status)
+	rw.Write(body)
+}
+
+func sameOriginRequest(r *http.Request) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin != "" {
+		if origin == "null" {
+			return false
+		}
+		u, err := url.Parse(origin)
+		if err != nil || u.Host == "" {
+			return false
+		}
+		return strings.EqualFold(u.Host, r.Host)
+	}
+	referer := strings.TrimSpace(r.Header.Get("Referer"))
+	if referer != "" {
+		u, err := url.Parse(referer)
+		if err != nil || u.Host == "" {
+			return false
+		}
+		return strings.EqualFold(u.Host, r.Host)
+	}
+	return true
+}
+
+func webSessionCookieValue(r *http.Request) string {
+	cookieHeader := r.Header.Get("Cookie")
+	for _, part := range strings.Split(cookieHeader, ";") {
+		name, v, ok := strings.Cut(strings.TrimFunc(part, isRustWhitespace), "=")
+		if ok && name == "plugroot_session" {
+			return v
+		}
+	}
+	return ""
+}
+
+func webCSRFTokenForScope(ctx *Context, scope string) string {
+	message := "plugroot-web-csrf-v1:" + scope
+	return hex.EncodeToString(hmacSHA256(webSessionSecret(ctx), []byte(message)))
+}
+
+func webCSRFTokenForRequest(ctx *Context, r *http.Request) string {
+	scope := "loopback"
+	if v := webSessionCookieValue(r); v != "" {
+		scope = v
+	}
+	return webCSRFTokenForScope(ctx, scope)
+}
+
+func webCSRFValid(ctx *Context, r *http.Request, body string) bool {
+	// Non-browser Basic-auth API clients do not use cookies.
+	if r.Header.Get("Authorization") != "" && webPassword(ctx) != nil && webSessionCookieValue(r) == "" {
+		return true
+	}
+	expected := webCSRFTokenForRequest(ctx, r)
+	if headerTok := strings.TrimSpace(r.Header.Get("X-CSRF-Token")); headerTok != "" {
+		return ctEq([]byte(headerTok), []byte(expected))
+	}
+	fields := parseFormBody(body)
+	if formTok := strings.TrimSpace(fields["_csrf"]); formTok != "" {
+		return ctEq([]byte(formTok), []byte(expected))
+	}
+	return false
 }
 
 func handleHTTP(ctx *Context, conn net.Conn) {

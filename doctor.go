@@ -413,11 +413,27 @@ func doctorUFW() doctorFinding {
 	if !strings.Contains(lower, "status: active") {
 		return finding("info", "ufw", "firewall status was not recognized", out.Text)
 	}
+	if ufwDefaultIncomingPermissive(out.Text) {
+		return finding("error", "ufw", "firewall default incoming policy allows traffic", out.Text)
+	}
 	broad := broadUFWAllowRules(out.Text)
 	if len(broad) == 0 {
 		return findingOK("ufw", "firewall is active with no broad inbound allow rules detected")
 	}
 	return finding("warn", "ufw", fmt.Sprintf("%d broad inbound allow rule(s) detected", len(broad)), limitLines(broad, 12))
+}
+
+func ufwDefaultIncomingPermissive(text string) bool {
+	for _, raw := range rustLines(text) {
+		lower := asciiLower(strings.TrimSpace(raw))
+		if !strings.HasPrefix(lower, "default:") {
+			continue
+		}
+		if strings.Contains(lower, "allow (incoming)") || strings.Contains(lower, "allow incoming") {
+			return true
+		}
+	}
+	return false
 }
 
 func doctorTailscale() doctorFinding {
@@ -444,7 +460,7 @@ func doctorTailscale() doctorFinding {
 }
 
 func doctorListeners(ctx *Context) doctorFinding {
-	expected := expectedManifestTCPPorts(ctx)
+	expected := expectedManifestTCPWildcardPorts(ctx)
 	out := runCommand("ss", []string{"-ltnupH"}, "", nil)
 	if out.Code != 0 {
 		return finding("warn", "listeners", "could not inspect listening sockets", out.Text)
@@ -504,8 +520,26 @@ func broadUFWAllowRules(text string) []string {
 	var out []string
 	for _, raw := range rustLines(text) {
 		line := strings.TrimSpace(raw)
-		if strings.Contains(line, "ALLOW IN") && strings.Contains(line, "Anywhere") &&
-			!strings.Contains(line, " on tailscale0") && !strings.Contains(line, "41641/udp") {
+		if line == "" {
+			continue
+		}
+		upper := strings.ToUpper(line)
+		idx := strings.Index(upper, "ALLOW IN")
+		if idx < 0 {
+			continue
+		}
+		toPart := strings.TrimSpace(line[:idx])
+		fromPart := strings.TrimSpace(line[idx+len("ALLOW IN"):])
+		// Strip trailing UFW comments or direction annotations.
+		if hashIdx := strings.IndexByte(fromPart, '#'); hashIdx >= 0 {
+			fromPart = strings.TrimSpace(fromPart[:hashIdx])
+		}
+		fromLower := asciiLower(fromPart)
+		toLower := asciiLower(toPart)
+		if strings.Contains(toLower, " on tailscale0") || strings.Contains(toLower, "41641/udp") {
+			continue
+		}
+		if strings.HasPrefix(fromLower, "anywhere") {
 			out = append(out, line)
 		}
 	}
@@ -530,6 +564,29 @@ func expectedManifestTCPPorts(ctx *Context) map[uint16]bool {
 			ports[*s.Port] = true
 		}
 		for _, descriptor := range s.Ports {
+			addTCPPortsFromDescriptor(descriptor, ports)
+		}
+	}
+	return ports
+}
+
+// expectedManifestTCPWildcardPorts returns only TCP ports whose manifest entry
+// explicitly allows a wildcard/non-loopback listener. Loopback-only bindings
+// (127.0.0.1, localhost, ::1) are excluded so an accidental 0.0.0.0 bind is flagged.
+func expectedManifestTCPWildcardPorts(ctx *Context) map[uint16]bool {
+	ports := map[uint16]bool{}
+	for _, s := range ctx.Manifest.Service {
+		if (s.Kind == "port" || s.Kind == "manual") && s.Port != nil {
+			host := strings.TrimSpace(deref(s.Host, "127.0.0.1"))
+			if host == "0.0.0.0" || host == "::" || host == "*" {
+				ports[*s.Port] = true
+			}
+		}
+		for _, descriptor := range s.Ports {
+			lower := asciiLower(descriptor)
+			if strings.Contains(lower, "loopback") || strings.Contains(lower, "127.0.0.1") || strings.Contains(lower, "::1") {
+				continue
+			}
 			addTCPPortsFromDescriptor(descriptor, ports)
 		}
 	}
@@ -671,7 +728,7 @@ func doctorDockerContainers(ctx *Context) []doctorFinding {
 		return []doctorFinding{finding("info", "docker", "could not inspect Docker containers", out.Text)}
 	}
 	expected := expectedContainerNames(ctx)
-	var stopped, unmanaged []string
+	var stopped, unhealthy, unmanaged []string
 	for _, line := range nonBlankLines(out.Text) {
 		parts := strings.SplitN(line, "\t", 3)
 		get := func(i int) string {
@@ -681,16 +738,24 @@ func doctorDockerContainers(ctx *Context) []doctorFinding {
 			return ""
 		}
 		name, status, project := get(0), get(1), get(2)
-		if !strings.HasPrefix(status, "Up ") {
+		lowerStatus := asciiLower(status)
+		switch {
+		case !strings.HasPrefix(status, "Up "):
 			stopped = append(stopped, name+": "+status)
-		} else if len(expected) > 0 && !expected[name] {
+		case strings.Contains(lowerStatus, "(unhealthy)"):
+			unhealthy = append(unhealthy, name+": "+status)
+		}
+		if strings.HasPrefix(status, "Up ") && len(expected) > 0 && !expected[name] {
 			unmanaged = append(unmanaged, fmt.Sprintf("%s: %s, project=%s", name, status, project))
 		}
 	}
 	var findings []doctorFinding
-	if len(stopped) == 0 {
-		findings = append(findings, findingOK("docker", "no stopped Docker containers detected"))
-	} else {
+	if len(unhealthy) > 0 {
+		findings = append(findings, finding("error", "docker-health", fmt.Sprintf("%d running Docker container(s) are unhealthy", len(unhealthy)), limitLines(unhealthy, 12)))
+	}
+	if len(stopped) == 0 && len(unhealthy) == 0 {
+		findings = append(findings, findingOK("docker", "no stopped or unhealthy Docker containers detected"))
+	} else if len(stopped) > 0 {
 		findings = append(findings, finding("warn", "docker", fmt.Sprintf("%d stopped Docker container(s) detected", len(stopped)), limitLines(stopped, 12)))
 	}
 	if len(unmanaged) > 0 {
